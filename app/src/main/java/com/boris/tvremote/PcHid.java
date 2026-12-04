@@ -489,13 +489,30 @@ public class PcHid {
     }
 
     /** Type text; switches the computer between English and Russian (Win+Space) when a letter needs it. */
-    public void typeText(String s) {
+    public void typeText(String s) { onQ(() -> typeNow(s)); }
+
+    private void typeNow(String s) {
+        boolean[] st = {ru};
+        for (int[] k : HidKeys.plan(s, st)) {
+            if (k == HidKeys.SWITCH_LAYOUT) switchLayoutNow();
+            else tapNow(k[0], k[1]);
+        }
+    }
+
+    /**
+     * The computer was not in the layout we assumed, so the text came out wrong ("ghbdtn" instead of "привет").
+     * Erase it, flip our assumption (now it matches the computer) and type it again; the Win+Space sent
+     * this time switches the right way. Also re-syncs everything typed afterwards.
+     */
+    public void fixLayout(String typed) {
         onQ(() -> {
-            boolean[] st = {ru};
-            for (int[] k : HidKeys.plan(s, st)) {
-                if (k == HidKeys.SWITCH_LAYOUT) switchLayoutNow();
-                else tapNow(k[0], k[1]);
-            }
+            int n = 0;
+            for (int i = 0; i < typed.length(); i++) if (HidKeys.typeable(typed.charAt(i))) n++;
+            for (int i = 0; i < n; i++) tapNow(0, HidKeys.BACKSPACE);
+            ru = !ru;
+            final boolean r = ru;
+            main.post(() -> listener.onPcLayout(r));
+            typeNow(typed);
         });
     }
 

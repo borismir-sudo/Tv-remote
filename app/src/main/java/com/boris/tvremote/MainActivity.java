@@ -90,7 +90,7 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
 
     // computer (PC) mode
     private PcHid pcHid;
-    private TextView segPc, pcChip, pcPadHint, pcLayoutKey;
+    private TextView segPc, pcChip, pcPadHint, pcLayoutKey, pcKbdLayout;
     private View pcPanel, pcBar;
     private AlertDialog pcKbdDialog;
     private String pcSent = "", pcHostName = "";
@@ -1652,6 +1652,10 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
 
     private void updatePcLayoutKey(boolean ru) {
         if (pcLayoutKey != null) pcLayoutKey.setText(ru ? L.s("ПК: RU", "PC: RU") : L.s("ПК: EN", "PC: EN"));
+        if (pcKbdLayout != null) {
+            pcKbdLayout.setText(L.s("Язык на компьютере: ", "Computer language: ") + (ru ? "RU (РУС)" : "EN (ENG)")
+                    + L.s(" — как у часов на экране?", " — same as next to the clock?"));
+        }
     }
 
     /** Touchpad for the computer: one finger = mouse, tap = click; two fingers: tap = right click, move = scroll. */
@@ -1738,9 +1742,19 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
         box.setPadding(dp(16), dp(8), dp(16), 0);
         TextView info = new TextView(this);
         info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        info.setText(L.s("Пишите — текст сразу печатается на компьютере. Для русских букв на компьютере должна быть добавлена русская раскладка.",
-                "Type — the text appears on the computer right away. For Russian letters the computer needs a Russian layout installed."));
+        info.setText(L.s("Пишите — текст сразу печатается на компьютере, язык на компьютере пульт переключает сам. "
+                        + "Вышли не те буквы (ghbdtn вместо привет) — нажмите «🔁 Исправить». "
+                        + "Не помогло — на компьютере не добавлен русский язык.",
+                "Type — the text appears on the computer right away; the remote switches the computer's language itself. "
+                        + "Wrong letters came out (ghbdtn instead of привет) — tap “🔁 Fix”. "
+                        + "Still wrong — the computer has no Russian keyboard added."));
         box.addView(info);
+        pcKbdLayout = new TextView(this);
+        pcKbdLayout.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        pcKbdLayout.setTypeface(Typeface.DEFAULT_BOLD);
+        pcKbdLayout.setPadding(0, dp(6), 0, 0);
+        box.addView(pcKbdLayout);
+        updatePcLayoutKey(pcHid != null && pcHid.isRu());
         final EditText field = new EditText(this);
         field.setHint(L.s("Текст…", "Text…"));
         field.setSingleLine(true);
@@ -1779,7 +1793,17 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
             pcSuppress = false;
             pcSent = "";
         });
+        Button fix = new Button(this);
+        fix.setText(L.s("🔁 Исправить", "🔁 Fix"));
+        fix.setAllCaps(false);
+        fix.setOnClickListener(v -> {
+            if (!pcCheck()) return;
+            pcHid.fixLayout(pcSent);
+            toast(pcSent.isEmpty() ? L.s("Раскладка пульта исправлена", "Layout fixed")
+                    : L.s("Стираю и печатаю заново…", "Erasing and typing again…"));
+        });
         btns.addView(back, new LinearLayout.LayoutParams(0, -2, 1f));
+        btns.addView(fix, new LinearLayout.LayoutParams(0, -2, 2f));
         btns.addView(enter, new LinearLayout.LayoutParams(0, -2, 2f));
         box.addView(btns);
         field.setOnEditorActionListener((v, a, ev) -> { enter.performClick(); return true; });
@@ -1854,6 +1878,7 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
     public void onPcLayout(boolean ru) {
         prefs.edit().putBoolean("pcRu", ru).apply();
         updatePcLayoutKey(ru);
+        if (isPcMode() && (pcKbdDialog == null || !pcKbdDialog.isShowing())) flash(L.s("Язык ПК: ", "PC language: ") + (ru ? "RU" : "EN"));
     }
 
     @Override
