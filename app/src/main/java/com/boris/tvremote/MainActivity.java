@@ -16,6 +16,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.DhcpInfo;
 import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -43,10 +44,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 
-public class MainActivity extends Activity implements TvClient.Listener {
+public class MainActivity extends Activity implements TvClient.Listener, PcHid.Listener {
 
     private static final int REQ_VOICE_INTENT = 101;
     private static final int REQ_MIC = 201;
+    private static final int REQ_BT = 301;
 
     // "Classic" palette
     private static final int C_BG = 0xFF111418;
@@ -86,6 +88,15 @@ public class MainActivity extends Activity implements TvClient.Listener {
     private boolean connected;
     private final ArrayDeque<String> logLines = new ArrayDeque<>();
 
+    // computer (PC) mode
+    private PcHid pcHid;
+    private TextView segPc, pcChip, pcPadHint, pcLayoutKey;
+    private View pcPanel, pcBar;
+    private AlertDialog pcKbdDialog;
+    private String pcSent = "", pcHostName = "";
+    private boolean pcSuppress, pcBtAsked, pcGuideShown;
+    private long pcNagAt;
+
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -109,6 +120,7 @@ public class MainActivity extends Activity implements TvClient.Listener {
             tv.connect();
             if ("mouse".equals(prefs.getString("mode", ""))) tv.prepareInput();
         }
+        if (isPcMode() && pcHid != null) pcHid.start();
         resumed = true;
         ui.removeCallbacks(infoPoll);
         ui.removeCallbacks(shotPoll);
@@ -222,6 +234,7 @@ public class MainActivity extends Activity implements TvClient.Listener {
     @Override
     protected void onDestroy() {
         if (recognizer != null) recognizer.destroy();
+        if (pcHid != null) pcHid.stop();
         tv.shutdown();
         super.onDestroy();
     }
@@ -275,8 +288,11 @@ public class MainActivity extends Activity implements TvClient.Listener {
         seg.setBackground(round(C_KEY, 22));
         segButtons = segItem(L.s("Кнопки", "Buttons"), v -> setMode("buttons"));
         segMouse = segItem(L.s("Мышь", "Mouse"), v -> setMode("mouse"));
-        seg.addView(segButtons, size(112, 36));
-        seg.addView(segMouse, margins(size(112, 36), 4, 0, 0, 0));
+        segPc = segItem("💻 " + L.s("ПК", "PC"), v -> setMode("pc"));
+        segPc.setContentDescription(L.s("Компьютер: клавиатура и мышь", "Computer: keyboard and mouse"));
+        seg.addView(segButtons, size(100, 36));
+        seg.addView(segMouse, margins(size(100, 36), 4, 0, 0, 0));
+        seg.addView(segPc, margins(size(100, 36), 4, 0, 0, 0));
         LinearLayout segRow = row();
         segRow.setGravity(Gravity.CENTER);
         segRow.addView(seg);
@@ -307,6 +323,7 @@ public class MainActivity extends Activity implements TvClient.Listener {
         bar.setVisibility(View.GONE);
         root.addView(bar, new LinearLayout.LayoutParams(-1, -2));
         focusBar = bar;
+        buildPcBar(root);
 
         // --- center (fills the free space): d-pad or touchpad; the log overlays it
         FrameLayout center = new FrameLayout(this);
@@ -325,6 +342,9 @@ public class MainActivity extends Activity implements TvClient.Listener {
         pad = buildPad();
         center.addView(dpad, new FrameLayout.LayoutParams(-1, -1));
         center.addView(pad, new FrameLayout.LayoutParams(-1, -1));
+        pcPanel = buildPcPanel();
+        pcPanel.setVisibility(View.GONE);
+        center.addView(pcPanel, new FrameLayout.LayoutParams(-1, -1));
         logView = text(L.s("Журнал пуст", "Log is empty"), 11, 0xFF9FD3A8, false);
         logView.setTypeface(Typeface.MONOSPACE);
         logView.setBackground(round(0xF00A0C0F, 16));
@@ -467,13 +487,16 @@ public class MainActivity extends Activity implements TvClient.Listener {
 
     /** Mouse + TV screen = focus mode: only the compact bar, the TV picture and the touchpad. */
     private void applyLayout() {
-        boolean mouse = "mouse".equals(prefs.getString("mode", "buttons"));
-        boolean focus = mouse;   // mouse mode always: compact bar, picture area, touchpad at the bottom
+        String mode = prefs.getString("mode", "buttons");
+        boolean mouse = "mouse".equals(mode);
+        boolean pc = "pc".equals(mode);
+        boolean focus = mouse || pc;   // mouse and PC modes: compact bar on top, the big pad below
         int normal = focus ? View.GONE : View.VISIBLE;
         for (View v : new View[]{headerRow, navRow, segRowView, rockerRow, appsRow, playRow}) {
             if (v != null) v.setVisibility(normal);
         }
-        if (focusBar != null) focusBar.setVisibility(focus ? View.VISIBLE : View.GONE);
+        if (focusBar != null) focusBar.setVisibility(mouse ? View.VISIBLE : View.GONE);
+        if (pcBar != null) pcBar.setVisibility(pc ? View.VISIBLE : View.GONE);
         if (eyeSeg != null) eyeSeg.setVisibility(mouse && !focus ? View.VISIBLE : View.GONE);
         if (eyeSeg != null) eyeSeg.setText(previewOn() ? L.s("👁 Экран ТВ: вкл", "👁 TV screen: on") : L.s("👁 Экран ТВ: выкл", "👁 TV screen: off"));
         if (eyeFocus != null) eyeFocus.setText(previewOn() ? "👁 ✓" : "👁 ✕");
@@ -932,12 +955,17 @@ public class MainActivity extends Activity implements TvClient.Listener {
 
     private void setMode(String mode) {
         boolean mouse = "mouse".equals(mode);
-        prefs.edit().putString("mode", mouse ? "mouse" : "buttons").apply();
-        dpad.setVisibility(mouse ? View.GONE : View.VISIBLE);
+        boolean pc = "pc".equals(mode);
+        boolean wasPc = isPcMode();
+        prefs.edit().putString("mode", mouse ? "mouse" : pc ? "pc" : "buttons").apply();
+        dpad.setVisibility(mouse || pc ? View.GONE : View.VISIBLE);
         pad.setVisibility(mouse ? View.VISIBLE : View.GONE);
-        styleSeg(segButtons, !mouse);
+        pcPanel.setVisibility(pc ? View.VISIBLE : View.GONE);
+        styleSeg(segButtons, !mouse && !pc);
         styleSeg(segMouse, mouse);
+        styleSeg(segPc, pc);
         applyLayout();
+        if (pc && !wasPc) enterPc();
         if (mouse && !ip().isEmpty()) {
             tv.prepareInput();
             tv.resetScreenshot();
@@ -1322,6 +1350,515 @@ public class MainActivity extends Activity implements TvClient.Listener {
         });
     }
 
+    // =====================================================================
+    // Computer (PC) mode: the phone becomes a Bluetooth keyboard + mouse for the computer on the TV's HDMI
+    // =====================================================================
+
+    private boolean isPcMode() { return "pc".equals(prefs.getString("mode", "")); }
+
+    private boolean pcReady() { return pcHid != null && pcHid.isConnected(); }
+
+    /** True if the computer is connected; otherwise a (not too frequent) hint. */
+    private boolean pcCheck() {
+        if (pcReady()) return true;
+        long now = SystemClock.uptimeMillis();
+        if (now - pcNagAt > 2500) {
+            pcNagAt = now;
+            toast(L.s("Компьютер не подключён — нажмите на строку сверху", "Computer not connected — tap the bar at the top"));
+        }
+        return false;
+    }
+
+    private void enterPc() {
+        int h = prefs.getInt("pcHdmi", 0);
+        if (h == 0) { choosePcHdmi(this::startPc); return; }
+        if (h > 0 && !ip().isEmpty()) tv.launch("com.webos.app.hdmi" + h);
+        startPc();
+    }
+
+    private void choosePcHdmi(Runnable then) {
+        String[] items = {"HDMI 1", "HDMI 2", "HDMI 3", L.s("Не переключать телевизор", "Don't switch the TV")};
+        new AlertDialog.Builder(this)
+                .setTitle(L.s("К какому входу телевизора подключён компьютер?", "Which TV input is the computer on?"))
+                .setItems(items, (d, w) -> {
+                    int h = w < 3 ? w + 1 : -1;
+                    prefs.edit().putInt("pcHdmi", h).apply();
+                    if (h > 0 && !ip().isEmpty()) tv.launch("com.webos.app.hdmi" + h);
+                    if (then != null) then.run();
+                })
+                .setOnCancelListener(d -> { if (then != null) then.run(); })
+                .show();
+    }
+
+    private void startPc() {
+        if (Build.VERSION.SDK_INT < 28) { onPcState(PcHid.ST_UNSUPPORTED, null); return; }
+        if (Build.VERSION.SDK_INT >= 31) {
+            List<String> miss = new ArrayList<>();
+            for (String p : new String[]{"android.permission.BLUETOOTH_CONNECT", "android.permission.BLUETOOTH_ADVERTISE"}) {
+                if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) miss.add(p);
+            }
+            if (!miss.isEmpty()) { requestPermissions(miss.toArray(new String[0]), REQ_BT); return; }
+        }
+        if (pcHid == null) pcHid = new PcHid(this, this, prefs.getString("pcAddr", null), prefs.getBoolean("pcRu", false));
+        pcHid.start();
+        if (pcHid.state() == PcHid.ST_BT_OFF && !pcBtAsked) { pcBtAsked = true; askBluetoothOn(); }
+    }
+
+    private void askBluetoothOn() {
+        try {
+            startActivity(new Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE));
+        } catch (Exception e) {
+            toast(L.s("Включите Bluetooth в настройках телефона", "Turn on Bluetooth in the phone settings"));
+        }
+    }
+
+    private void pcChipTap() {
+        if (pcHid == null) { startPc(); return; }
+        int s = pcHid.state();
+        if (s == PcHid.ST_BT_OFF) { askBluetoothOn(); return; }
+        if (s == PcHid.ST_UNSUPPORTED) {
+            new AlertDialog.Builder(this)
+                    .setTitle(L.s("Не получится на этом телефоне", "Not possible on this phone"))
+                    .setMessage(L.s("Телефон не умеет работать Bluetooth-клавиатурой (нужен Android 9+). Подключите к компьютеру обычную беспроводную клавиатуру с тачпадом.",
+                            "This phone can't act as a Bluetooth keyboard (needs Android 9+). Use a regular wireless keyboard with a touchpad."))
+                    .setPositiveButton("OK", null).show();
+            return;
+        }
+        if (s == PcHid.ST_FAILED || s == PcHid.ST_STARTING) pcHid.start();
+        showPcConnect();
+    }
+
+    private void showPcConnect() {
+        if (pcHid == null) { startPc(); return; }
+        String phone = pcHid.phoneName();
+        int h = prefs.getInt("pcHdmi", 0);
+        String status = pcReady()
+                ? L.s("✓ Подключено к: ", "✓ Connected to: ") + pcHostName
+                : L.s("Компьютер не подключён.", "No computer connected.");
+        String msg = status + "\n\n"
+                + L.s("Первое подключение (один раз):\n", "First time (once):\n")
+                + L.s("1) На компьютере: Параметры → Bluetooth и устройства → Добавить устройство → Bluetooth (Windows 10: Устройства → Добавление Bluetooth).\n",
+                      "1) On the computer: Settings → Bluetooth & devices → Add device → Bluetooth (Windows 10: Devices → Add Bluetooth).\n")
+                + L.s("2) Нажмите «Сделать телефон видимым», потом выберите на компьютере «", "2) Tap “Make phone visible”, then pick “")
+                + (phone.isEmpty() ? L.s("ваш телефон", "your phone") : phone)
+                + L.s("» и подтвердите код на обоих экранах.\n\n", "” on the computer and confirm the code on both screens.\n\n")
+                + L.s("Если телефон уже был сопряжён с этим компьютером раньше — сначала удалите его на компьютере и добавьте заново.\n\n",
+                      "If the phone was paired with this computer before — remove it on the computer first, then add it again.\n\n")
+                + L.s("Дальше пульт подключается к компьютеру сам.", "After that the remote reconnects by itself.");
+        new AlertDialog.Builder(this)
+                .setTitle(L.s("Компьютер по Bluetooth", "Computer via Bluetooth"))
+                .setMessage(msg)
+                .setPositiveButton(L.s("Сделать телефон видимым", "Make phone visible"), (d, w) -> {
+                    try { pcHid.makeDiscoverable(this); } catch (Exception e) { toast(String.valueOf(e.getMessage())); }
+                })
+                .setNeutralButton(L.s("Сопряжённые", "Paired"), (d, w) -> pickPairedPc())
+                .setNegativeButton(h > 0 ? L.s("Вход ТВ: HDMI ", "TV input: HDMI ") + h : L.s("Вход ТВ…", "TV input…"), (d, w) -> choosePcHdmi(null))
+                .show();
+    }
+
+    private void pickPairedPc() {
+        final List<android.bluetooth.BluetoothDevice> list = pcHid.bonded();
+        final boolean canForget = pcHid.hasSavedComputer();
+        String[] names = new String[list.size() + (canForget ? 1 : 0)];
+        for (int i = 0; i < list.size(); i++) {
+            names[i] = (PcHid.isComputer(list.get(i)) ? "💻 " : "") + PcHid.name(list.get(i));
+        }
+        if (canForget) names[names.length - 1] = L.s("✕ Забыть компьютер", "✕ Forget the computer");
+        if (names.length == 0) {
+            toast(L.s("Сопряжённых устройств нет — сначала «Сделать телефон видимым»", "Nothing paired yet — use “Make phone visible” first"));
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(L.s("Подключить компьютер", "Connect a computer"))
+                .setItems(names, (d, w) -> {
+                    if (w >= list.size()) {
+                        pcHid.forget();
+                        onPcHost(null);
+                        toast(L.s("Компьютер забыт", "Computer forgotten"));
+                        return;
+                    }
+                    pcHid.connect(list.get(w));
+                })
+                .show();
+    }
+
+    private void buildPcBar(LinearLayout root) {
+        LinearLayout bar = row();
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        TextView exit = segItem("◀  " + L.s("ТВ", "TV"), v -> setMode("buttons"));
+        exit.setBackground(round(C_KEY, 20));
+        exit.setPadding(dp(12), 0, dp(12), 0);
+        bar.addView(exit, new LinearLayout.LayoutParams(-2, dp(44)));
+        pcChip = segItem("⚪ " + L.s("Компьютер не подключён — нажмите", "No computer — tap to connect"), v -> pcChipTap());
+        pcChip.setBackground(round(C_KEY, 20));
+        pcChip.setSingleLine(true);
+        pcChip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        pcChip.setPadding(dp(12), 0, dp(12), 0);
+        pcChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        pcChip.setOnLongClickListener(v -> {
+            logView.setVisibility(logView.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+            return true;
+        });
+        bar.addView(pcChip, margins(new LinearLayout.LayoutParams(0, dp(44), 1f), 6, 0, 0, 0));
+        bar.addView(key(R.drawable.ic_kbd, null, C_KEY, C_TEXT, 22, 20, L.s("Клавиатура компьютера", "Computer keyboard"),
+                v -> showPcKeyboard()), margins(size(50, 44), 6, 0, 0, 0));
+        View pcMic = key(R.drawable.ic_mic, null, C_TEXT, C_BG, 22, 20, L.s("Голосом на компьютер", "Voice to computer"),
+                v -> { if (pcCheck()) voice(false); });
+        pcMic.setOnLongClickListener(v -> {   // long press: switch the voice language
+            haptic(v);
+            setLang(lang().startsWith("ru") ? "en-US" : "ru-RU");
+            toast(L.s("Голос: ", "Voice: ") + (lang().startsWith("ru") ? "русский" : "English"));
+            return true;
+        });
+        bar.addView(pcMic, margins(size(50, 44), 6, 0, 0, 0));
+        bar.setVisibility(View.GONE);
+        root.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        pcBar = bar;
+    }
+
+    private View buildPcPanel() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        // touchpad
+        FrameLayout padf = new FrameLayout(this);
+        GradientDrawable bg = round(C_PAD, 24);
+        bg.setStroke(dp(1), C_PAD_EDGE);
+        padf.setBackground(bg);
+        LinearLayout hints = new LinearLayout(this);
+        hints.setOrientation(LinearLayout.VERTICAL);
+        hints.setGravity(Gravity.CENTER_HORIZONTAL);
+        ImageView cur = new ImageView(this);
+        cur.setImageResource(R.drawable.ic_cursor);
+        cur.setColorFilter(0xFF3A414C, PorterDuff.Mode.SRC_IN);
+        hints.addView(cur, size(32, 32));
+        TextView h1 = text(L.s("Мышь компьютера", "Computer mouse"), 14, 0xFFC9CED6, true);
+        h1.setGravity(Gravity.CENTER);
+        pcPadHint = text(L.s("Нажмите на строку сверху, чтобы подключить компьютер", "Tap the bar at the top to connect a computer"), 12, C_DIM, false);
+        pcPadHint.setGravity(Gravity.CENTER);
+        hints.addView(h1, margins(new LinearLayout.LayoutParams(-2, -2), 0, 6, 0, 0));
+        hints.addView(pcPadHint, margins(new LinearLayout.LayoutParams(-2, -2), 0, 2, 0, 0));
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
+        hlp.setMargins(dp(16), 0, dp(16), 0);
+        padf.addView(hints, hlp);
+        padf.setOnTouchListener(new PcPadTouch());
+        box.addView(padf, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        // mouse buttons — hold "Левая" and move on the pad to drag
+        LinearLayout mb = row();
+        mb.addView(pcHoldKey(0, L.s("Левая", "Left"), 15,
+                () -> { if (pcCheck()) pcHid.button(PcHid.BTN_LEFT, true); },
+                () -> { if (pcHid != null) pcHid.button(PcHid.BTN_LEFT, false); }), weightLp(0));
+        mb.addView(pcHoldKey(0, L.s("Правая", "Right"), 15,
+                () -> { if (pcCheck()) pcHid.button(PcHid.BTN_RIGHT, true); },
+                () -> { if (pcHid != null) pcHid.button(PcHid.BTN_RIGHT, false); }), weightLp(8));
+        box.addView(mb, margins(new LinearLayout.LayoutParams(-1, dp(52)), 0, 8, 0, 0));
+
+        // keys (held = the computer repeats them, like a real keyboard)
+        LinearLayout r1 = row();
+        r1.addView(pcKey("Esc", 0, HidKeys.ESC), weightLp(0));
+        r1.addView(pcKey("Tab", 0, HidKeys.TAB), weightLp(6));
+        r1.addView(pcKey("Win", HidKeys.MOD_WIN, 0), weightLp(6));
+        r1.addView(pcHoldKey(0, "Alt+Tab", 13, () -> { if (pcCheck()) pcHid.altTab(); }, () -> { }), weightLp(6, 1.5f));
+        r1.addView(pcKey("⌫", 0, HidKeys.BACKSPACE), weightLp(6));
+        r1.addView(pcKey("↵", 0, HidKeys.ENTER), weightLp(6));
+        box.addView(r1, margins(new LinearLayout.LayoutParams(-1, dp(46)), 0, 8, 0, 0));
+
+        LinearLayout r2 = row();
+        r2.addView(pcIconKey(R.drawable.ic_left, L.s("Влево", "Left"), HidKeys.LEFT), weightLp(0));
+        r2.addView(pcIconKey(R.drawable.ic_up, L.s("Вверх", "Up"), HidKeys.UP), weightLp(6));
+        r2.addView(pcIconKey(R.drawable.ic_down, L.s("Вниз", "Down"), HidKeys.DOWN), weightLp(6));
+        r2.addView(pcIconKey(R.drawable.ic_right, L.s("Вправо", "Right"), HidKeys.RIGHT), weightLp(6));
+        r2.addView(pcKey("Del", 0, HidKeys.DELETE), weightLp(6));
+        box.addView(r2, margins(new LinearLayout.LayoutParams(-1, dp(46)), 0, 8, 0, 0));
+
+        LinearLayout r3 = row();
+        FrameLayout lay = key(0, "EN", C_KEY, C_TEXT, 14, 0, L.s("Раскладка компьютера", "Computer layout"), v -> {
+            if (pcCheck()) pcHid.switchLayout();
+        });
+        lay.setOnLongClickListener(v -> {
+            if (pcHid == null) return true;
+            pcHid.setRu(!pcHid.isRu());
+            toast(L.s("Исправлена только подпись — на компьютере ничего не нажато", "Label fixed only — nothing pressed on the computer"));
+            return true;
+        });
+        pcLayoutKey = (TextView) lay.getChildAt(0);
+        pcLayoutKey.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        updatePcLayoutKey(prefs.getBoolean("pcRu", false));
+        r3.addView(lay, weightLp(0, 1.3f));
+        r3.addView(pcKey("Ctrl+Alt+Del", HidKeys.MOD_CTRL | HidKeys.MOD_ALT, HidKeys.DELETE), weightLp(6, 2f));
+        r3.addView(pcMediaKey(R.drawable.ic_playpause, L.s("Пауза / воспроизведение", "Play / pause"), HidKeys.CC_PLAY_PAUSE, false), weightLp(6));
+        r3.addView(pcMediaKey(0, "🔉", HidKeys.CC_VOL_DOWN, true), weightLp(6));
+        r3.addView(pcMediaKey(0, "🔊", HidKeys.CC_VOL_UP, true), weightLp(6));
+        box.addView(r3, margins(new LinearLayout.LayoutParams(-1, dp(46)), 0, 8, 0, 0));
+        return box;
+    }
+
+    private LinearLayout.LayoutParams weightLp(int leftGapDp, float weight) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, weight);
+        lp.setMargins(dp(leftGapDp), 0, 0, 0);
+        return lp;
+    }
+
+    /** A key for the computer: pressed while the finger is down, so holding it repeats like a real key. */
+    private FrameLayout pcHoldKey(int iconRes, String label, int textSp, Runnable down, Runnable up) {
+        FrameLayout f = key(iconRes, iconRes != 0 ? null : label, C_KEY, C_TEXT, 14, 22, label, v -> { });
+        if (iconRes == 0 && textSp > 0 && f.getChildAt(0) instanceof TextView) {
+            ((TextView) f.getChildAt(0)).setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp);
+        }
+        f.setOnTouchListener((v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    v.setPressed(true);
+                    haptic(v);
+                    down.run();
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    v.setPressed(false);
+                    up.run();
+                    return true;
+                default:
+                    return true;
+            }
+        });
+        return f;
+    }
+
+    private FrameLayout pcKey(String label, int mods, int code) {
+        return pcHoldKey(0, label, 13,
+                () -> { if (pcCheck()) pcHid.keyDown(mods, code); },
+                () -> { if (pcHid != null) pcHid.keyUp(); });
+    }
+
+    private FrameLayout pcIconKey(int icon, String desc, int code) {
+        return pcHoldKey(icon, desc, 0,
+                () -> { if (pcCheck()) pcHid.keyDown(0, code); },
+                () -> { if (pcHid != null) pcHid.keyUp(); });
+    }
+
+    /** Media key for the computer (play/pause, its own volume). Volume keys repeat while held. */
+    private FrameLayout pcMediaKey(int icon, String label, int usage, boolean repeat) {
+        final Runnable[] rep = new Runnable[1];
+        rep[0] = () -> { if (pcReady()) { pcHid.consumerTap(usage); ui.postDelayed(rep[0], 140); } };
+        return pcHoldKey(icon, label, 17,
+                () -> {
+                    if (!pcCheck()) return;
+                    pcHid.consumerTap(usage);
+                    if (repeat) ui.postDelayed(rep[0], 420);
+                },
+                () -> ui.removeCallbacks(rep[0]));
+    }
+
+    private void updatePcLayoutKey(boolean ru) {
+        if (pcLayoutKey != null) pcLayoutKey.setText(ru ? L.s("ПК: RU", "PC: RU") : L.s("ПК: EN", "PC: EN"));
+    }
+
+    /** Touchpad for the computer: one finger = mouse, tap = click; two fingers: tap = right click, move = scroll. */
+    private class PcPadTouch implements View.OnTouchListener {
+        float lastX, lastY, travel, ax, ay, aw, ap;
+        long downAt;
+        boolean two;
+
+        @Override
+        public boolean onTouch(View v, MotionEvent e) {
+            v.getParent().requestDisallowInterceptTouchEvent(true);
+            float density = getResources().getDisplayMetrics().density;
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    lastX = e.getX();
+                    lastY = e.getY();
+                    travel = 0;
+                    two = false;
+                    ax = ay = aw = ap = 0;
+                    downAt = SystemClock.uptimeMillis();
+                    pcCheck();
+                    return true;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    two = true;
+                    lastX = avg(e, true);
+                    lastY = avg(e, false);
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    if (!pcReady()) return true;
+                    if (two) {
+                        if (e.getPointerCount() < 2) return true;   // one finger lifted: wait for the other
+                        float x = avg(e, true), y = avg(e, false);
+                        float dx = (x - lastX) / density, dy = (y - lastY) / density;
+                        lastX = x;
+                        lastY = y;
+                        travel += (float) Math.hypot(dx, dy);
+                        aw += dy / 12f;      // natural scrolling, like on the phone screen
+                        ap += -dx / 12f;
+                        int iw = (int) aw, ip = (int) ap;
+                        if (iw != 0 || ip != 0) { pcHid.scroll(iw, ip); aw -= iw; ap -= ip; }
+                    } else {
+                        float dx = (e.getX() - lastX) / density, dy = (e.getY() - lastY) / density;
+                        lastX = e.getX();
+                        lastY = e.getY();
+                        float dist = (float) Math.hypot(dx, dy);
+                        travel += dist;
+                        // Windows adds its own pointer acceleration, so keep ours gentle.
+                        float sens = prefs.getFloat("sens", 1.6f);
+                        float accel = 1f + Math.min(dist / 14f, 2f);   // faster swipe = bigger jump
+                        ax += dx * sens * accel;
+                        ay += dy * sens * accel;
+                        int ix = (int) ax, iy = (int) ay;
+                        if (ix != 0 || iy != 0) { pcHid.move(ix, iy); ax -= ix; ay -= iy; }
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP: {
+                    long dur = SystemClock.uptimeMillis() - downAt;
+                    if (pcReady() && travel < 10 && dur < 300) {
+                        haptic(v);
+                        if (two) { pcHid.click(PcHid.BTN_RIGHT); flash(L.s("Правый клик", "Right click")); }
+                        else { pcHid.click(PcHid.BTN_LEFT); flash(L.s("Клик", "Click")); }
+                    }
+                    return true;
+                }
+                default:
+                    return true;
+            }
+        }
+
+        private float avg(MotionEvent e, boolean x) {
+            float s = 0;
+            for (int k = 0; k < e.getPointerCount(); k++) s += x ? e.getX(k) : e.getY(k);
+            return s / e.getPointerCount();
+        }
+    }
+
+    /** Keyboard for the computer: every letter is typed on the computer as you write. */
+    private void showPcKeyboard() {
+        if (!pcCheck()) return;
+        if (pcKbdDialog != null && pcKbdDialog.isShowing()) return;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), 0);
+        TextView info = new TextView(this);
+        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        info.setText(L.s("Пишите — текст сразу печатается на компьютере. Для русских букв на компьютере должна быть добавлена русская раскладка.",
+                "Type — the text appears on the computer right away. For Russian letters the computer needs a Russian layout installed."));
+        box.addView(info);
+        final EditText field = new EditText(this);
+        field.setHint(L.s("Текст…", "Text…"));
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        field.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        box.addView(field);
+        pcSent = "";
+        field.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
+            public void onTextChanged(CharSequence c, int a, int b, int d) { }
+            public void afterTextChanged(android.text.Editable ed) { if (!pcSuppress) syncPcText(ed.toString()); }
+        });
+        field.setOnKeyListener((v, code, ev) -> {
+            // Backspace on an empty field still deletes on the computer.
+            if (code == KeyEvent.KEYCODE_DEL && ev.getAction() == KeyEvent.ACTION_DOWN && field.length() == 0) {
+                if (pcHid != null) pcHid.tap(0, HidKeys.BACKSPACE);
+                return true;
+            }
+            return false;
+        });
+        LinearLayout btns = row();
+        Button back = new Button(this);
+        back.setText("⌫");
+        back.setOnClickListener(v -> {
+            int n = field.length();
+            if (n > 0) field.getText().delete(n - 1, n);   // the text sync sends the backspace
+            else if (pcHid != null) pcHid.tap(0, HidKeys.BACKSPACE);
+        });
+        Button enter = new Button(this);
+        enter.setText(L.s("Ввод ↵", "Enter ↵"));
+        enter.setAllCaps(false);
+        enter.setOnClickListener(v -> {
+            if (pcHid != null) pcHid.tap(0, HidKeys.ENTER);
+            pcSuppress = true;
+            field.setText("");
+            pcSuppress = false;
+            pcSent = "";
+        });
+        btns.addView(back, new LinearLayout.LayoutParams(0, -2, 1f));
+        btns.addView(enter, new LinearLayout.LayoutParams(0, -2, 2f));
+        box.addView(btns);
+        field.setOnEditorActionListener((v, a, ev) -> { enter.performClick(); return true; });
+        pcKbdDialog = new AlertDialog.Builder(this).setTitle(L.s("Клавиатура компьютера", "Computer keyboard")).setView(box)
+                .setPositiveButton(L.s("Закрыть", "Close"), null).create();
+        pcKbdDialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        pcKbdDialog.show();
+        field.requestFocus();
+    }
+
+    private void syncPcText(String now) {
+        HidKeys.Diff d = HidKeys.diff(pcSent, now);
+        pcSent = now;
+        if (pcHid == null) return;
+        if (d.backspaces > 0) pcHid.backspaces(d.backspaces);
+        if (!d.add.isEmpty()) pcHid.typeText(d.add);
+    }
+
+    // ---------------- PcHid.Listener ----------------
+
+    @Override
+    public void onPcState(int state, String hostName) {
+        if (hostName != null) pcHostName = hostName;
+        String chip, hint;
+        switch (state) {
+            case PcHid.ST_UNSUPPORTED:
+                chip = "⚠ " + L.s("Телефон не умеет быть клавиатурой", "Phone can't act as a keyboard");
+                hint = L.s("Нужен Android 9+ с Bluetooth", "Needs Android 9+ with Bluetooth");
+                break;
+            case PcHid.ST_BT_OFF:
+                chip = "⚪ " + L.s("Bluetooth выключен — нажмите", "Bluetooth is off — tap");
+                hint = L.s("Включите Bluetooth на телефоне", "Turn on Bluetooth on the phone");
+                break;
+            case PcHid.ST_STARTING:
+                chip = "⏳ " + L.s("Запуск Bluetooth…", "Starting Bluetooth…");
+                hint = "";
+                break;
+            case PcHid.ST_CONNECTING:
+                chip = "⏳ " + L.s("Подключаюсь к ", "Connecting to ") + (hostName == null ? "…" : hostName);
+                hint = L.s("Компьютер должен быть включён и рядом", "The computer must be on and nearby");
+                break;
+            case PcHid.ST_CONNECTED:
+                chip = "🔵 " + pcHostName;
+                hint = L.s("касание — клик · два пальца: касание — правый клик, вести — прокрутка",
+                        "tap — click · two fingers: tap — right click, move — scroll");
+                break;
+            case PcHid.ST_FAILED:
+                chip = "⚠ " + L.s("Bluetooth-клавиатура занята — нажмите", "Bluetooth keyboard busy — tap");
+                hint = L.s("Закройте другие приложения «клавиатура/мышь по Bluetooth»", "Close other Bluetooth keyboard/mouse apps");
+                break;
+            default:
+                chip = "⚪ " + L.s("Компьютер не подключён — нажмите", "No computer — tap to connect");
+                hint = L.s("Нажмите на строку сверху, чтобы подключить компьютер", "Tap the bar at the top to connect a computer");
+        }
+        if (pcChip != null) pcChip.setText(chip);
+        if (pcPadHint != null) pcPadHint.setText(hint);
+        log(L.s("ПК: ", "PC: ") + chip);
+        // First time with no remembered computer: show how to pair.
+        if (state == PcHid.ST_READY && pcHid != null && !pcHid.hasSavedComputer() && !pcGuideShown && isPcMode() && !isFinishing()) {
+            pcGuideShown = true;
+            showPcConnect();
+        }
+    }
+
+    @Override
+    public void onPcHost(String address) {
+        if (address == null) prefs.edit().remove("pcAddr").apply();
+        else prefs.edit().putString("pcAddr", address).apply();
+    }
+
+    @Override
+    public void onPcLayout(boolean ru) {
+        prefs.edit().putBoolean("pcRu", ru).apply();
+        updatePcLayoutKey(ru);
+    }
+
+    @Override
+    public void onPcLog(String text) { log(L.s("ПК: ", "PC: ") + text); }
+
     // ---------------- voice ----------------
 
     private void voice(boolean toYoutube) {
@@ -1340,6 +1877,12 @@ public class MainActivity extends Activity implements TvClient.Listener {
         if (requestCode == REQ_MIC) {
             if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startListening();
             else voiceIntent();
+        } else if (requestCode == REQ_BT) {
+            boolean all = results.length > 0;
+            for (int r : results) all &= r == PackageManager.PERMISSION_GRANTED;
+            if (all) startPc();
+            else toast(L.s("Без разрешения «Устройства поблизости» телефон не сможет быть клавиатурой компьютера",
+                    "Without the “Nearby devices” permission the phone can't act as the computer's keyboard"));
         }
     }
 
@@ -1397,6 +1940,13 @@ public class MainActivity extends Activity implements TvClient.Listener {
     }
 
     private void handleVoiceText(String t) {
+        if (isPcMode()) {
+            log(L.s("голос: «", "voice: “") + t + "»" + L.s(" → компьютер", " → computer"));
+            flash("🎤 " + t);
+            if (pcReady()) pcHid.typeText(t);
+            else toast(L.s("Компьютер не подключён", "Computer not connected"));
+            return;
+        }
         log(L.s("голос: «", "voice: “") + t + "»" + (voiceToYoutube ? " → YouTube" : L.s(" → поле поиска", " → search field")));
         flash("🎤 " + t);
         if (voiceToYoutube) tv.youtubeSearch(t);

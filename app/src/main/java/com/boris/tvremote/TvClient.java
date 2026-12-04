@@ -84,6 +84,7 @@ public class TvClient {
         exec.execute(() -> {
             try {
                 sendInput("type:button\nname:" + name + "\n\n");
+                listener.onLog(L.s("кнопка ", "key ") + name);
             } catch (Exception e) {
                 // one retry with a fresh input socket
                 try { closeInput(); sendInput("type:button\nname:" + name + "\n\n"); }
