@@ -13,6 +13,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -103,6 +104,12 @@ public class PcHid {
     public boolean isConnected() { return state == ST_CONNECTED && host != null; }
     public boolean isRu() { return ru; }
     public boolean hasSavedComputer() { return savedAddress != null; }
+
+    /** Name of the remembered computer ("" if none). */
+    public String savedName() {
+        BluetoothDevice d = savedDevice();
+        return d == null ? "" : name(d);
+    }
 
     private void setState(int s, String name) {
         state = s;
@@ -224,9 +231,10 @@ public class PcHid {
                 if (host == null) setState(ST_CONNECTING, name(device));
             } else if (st == BluetoothProfile.STATE_DISCONNECTED) {
                 if (host == null || device.equals(host)) {
+                    boolean was = host != null;
                     host = null;
                     if (registered) setState(ST_READY, null);
-                    log("disconnected: " + name(device));
+                    if (was) log("disconnected: " + name(device));
                 }
             }
         }
@@ -273,19 +281,66 @@ public class PcHid {
         if (d != null) connect(d);
     }
 
+    /** Try again now (e.g. the computer was just switched on). */
+    public void reconnectNow() {
+        if (hid == null || !registered) { start(); return; }
+        if (host == null && state != ST_CONNECTING) reconnect();
+    }
+
+    private volatile boolean auto;
+    private volatile long autoUntil;
+    private final Runnable autoTick = new Runnable() {
+        @Override public void run() {
+            if (!auto || stopping) return;
+            if (SystemClock.uptimeMillis() > autoUntil) { auto = false; return; }   // don't keep paging (or waking) it forever
+            if (adapter != null && adapter.isEnabled()) {
+                if (hid == null && !proxyRequested && state != ST_UNSUPPORTED) start();
+                else if (hid != null && registered && host == null && state != ST_CONNECTING) {
+                    BluetoothDevice d = savedDevice();
+                    if (d != null) connect(d, true);
+                }
+            }
+            main.postDelayed(this, 8000);
+        }
+    };
+
+    /**
+     * While on (for 3 minutes after the last call), keep knocking on the remembered computer every few seconds:
+     * it may be switched off or still starting Windows. A Bluetooth keyboard has to reconnect by itself;
+     * the computer won't call it.
+     */
+    public void setAutoReconnect(boolean on) {
+        if (on) {
+            autoUntil = SystemClock.uptimeMillis() + 180_000;   // each call gives it 3 more minutes
+            if (!auto) {
+                auto = true;
+                main.removeCallbacks(autoTick);
+                main.postDelayed(autoTick, 6000);
+            }
+        } else {
+            auto = false;
+            main.removeCallbacks(autoTick);
+        }
+    }
+
     /** Connect to a computer that is already paired with the phone. */
-    public void connect(BluetoothDevice d) {
+    public void connect(BluetoothDevice d) { connect(d, false); }
+
+    private volatile int attempt;
+
+    private void connect(BluetoothDevice d, boolean quiet) {
         BluetoothHidDevice h = hid;
         if (h == null || !registered || d == null) return;
         setState(ST_CONNECTING, name(d));
         boolean ok;
         try { ok = h.connect(d); } catch (Exception e) { ok = false; }
-        log("connect " + name(d) + " → " + ok);
+        if (!quiet || !ok) log("connect " + name(d) + " → " + ok);
         if (!ok) { setState(ST_READY, null); return; }
+        final int mine = ++attempt;
         main.postDelayed(() -> {
-            if (state == ST_CONNECTING && host == null) {
+            if (mine == attempt && state == ST_CONNECTING && host == null) {
                 setState(ST_READY, null);
-                log("no answer from " + name(d));
+                if (!quiet) log("no answer from " + name(d));
             }
         }, 12000);
     }

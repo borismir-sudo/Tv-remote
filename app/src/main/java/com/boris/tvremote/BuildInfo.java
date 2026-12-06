@@ -1,6 +1,6 @@
 package com.boris.tvremote;
 
 final class BuildInfo {
-    static final String VERSION = "3.4";
+    static final String VERSION = "3.5";
     private BuildInfo() { }
 }

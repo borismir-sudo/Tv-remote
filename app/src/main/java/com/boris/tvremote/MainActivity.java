@@ -93,7 +93,7 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
     private TextView segPc, pcChip, pcPadHint, pcLayoutKey, pcKbdLayout;
     private View pcPanel, pcBar;
     private AlertDialog pcKbdDialog;
-    private String pcSent = "", pcHostName = "";
+    private String pcSent = "", pcHostName = "", pcLastChip = "";
     private boolean pcSuppress, pcBtAsked, pcGuideShown;
     private long pcNagAt;
 
@@ -120,7 +120,10 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
             tv.connect();
             if ("mouse".equals(prefs.getString("mode", ""))) tv.prepareInput();
         }
-        if (isPcMode() && pcHid != null) pcHid.start();
+        if (isPcMode() && pcHid != null) {
+            pcHid.start();
+            pcHid.setAutoReconnect(true);
+        }
         resumed = true;
         ui.removeCallbacks(infoPoll);
         ui.removeCallbacks(shotPoll);
@@ -131,6 +134,7 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
     @Override
     protected void onPause() {
         resumed = false;
+        if (pcHid != null) pcHid.setAutoReconnect(false);
         ui.removeCallbacks(infoPoll);
         ui.removeCallbacks(shotPoll);
         super.onPause();
@@ -966,6 +970,7 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
         styleSeg(segPc, pc);
         applyLayout();
         if (pc && !wasPc) enterPc();
+        if (!pc && wasPc && pcHid != null) pcHid.setAutoReconnect(false);
         if (mouse && !ip().isEmpty()) {
             tv.prepareInput();
             tv.resetScreenshot();
@@ -1361,10 +1366,16 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
     /** True if the computer is connected; otherwise a (not too frequent) hint. */
     private boolean pcCheck() {
         if (pcReady()) return true;
+        boolean known = pcHid != null && pcHid.hasSavedComputer();
+        if (known) {   // touching the pad or a key = "I want the computer now": knock again
+            pcHid.setAutoReconnect(true);
+            pcHid.reconnectNow();
+        }
         long now = SystemClock.uptimeMillis();
         if (now - pcNagAt > 2500) {
             pcNagAt = now;
-            toast(L.s("Компьютер не подключён — нажмите на строку сверху", "Computer not connected — tap the bar at the top"));
+            toast(known ? L.s("Подключаюсь к компьютеру… Он включён?", "Connecting to the computer… Is it on?")
+                    : L.s("Компьютер не подключён — нажмите на строку сверху", "Computer not connected — tap the bar at the top"));
         }
         return false;
     }
@@ -1401,6 +1412,7 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
         }
         if (pcHid == null) pcHid = new PcHid(this, this, prefs.getString("pcAddr", null), prefs.getBoolean("pcRu", false));
         pcHid.start();
+        pcHid.setAutoReconnect(true);
         if (pcHid.state() == PcHid.ST_BT_OFF && !pcBtAsked) { pcBtAsked = true; askBluetoothOn(); }
     }
 
@@ -1425,7 +1437,103 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
             return;
         }
         if (s == PcHid.ST_FAILED || s == PcHid.ST_STARTING) pcHid.start();
-        showPcConnect();
+        if (!pcHid.hasSavedComputer()) { showPcConnect(); return; }
+        showPcMenu();
+    }
+
+    /** Menu behind the status bar once a computer is known. */
+    private void showPcMenu() {
+        final boolean saved = pcHid.hasSavedComputer();
+        final String name = saved ? pcHid.savedName() : "";
+        final int h = prefs.getInt("pcHdmi", 0);
+        final List<String> labels = new ArrayList<>();
+        final List<Runnable> acts = new ArrayList<>();
+        if (!pcReady() && saved) {
+            labels.add("🔄 " + L.s("Подключиться сейчас", "Connect now"));
+            acts.add(() -> { pcHid.reconnectNow(); toast(L.s("Подключаюсь к ", "Connecting to ") + name); });
+        }
+        labels.add("⏻ " + L.s("Включить компьютер (по сети)", "Turn the computer on (network)"));
+        acts.add(this::wakePc);
+        labels.add("📶 " + L.s("Подключить новый компьютер", "Pair a new computer"));
+        acts.add(this::showPcConnect);
+        labels.add("💻 " + L.s("Выбрать из сопряжённых", "Choose a paired one"));
+        acts.add(this::pickPairedPc);
+        labels.add("📺 " + (h > 0 ? L.s("Вход ТВ: HDMI ", "TV input: HDMI ") + h : L.s("Вход ТВ: не переключать", "TV input: don't switch")));
+        acts.add(() -> choosePcHdmi(null));
+        String title = pcReady() ? "🔵 " + pcHostName
+                : saved ? "⏳ " + L.s("Жду «", "Waiting for “") + name + L.s("»", "”")
+                : L.s("Компьютер не подключён", "No computer connected");
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(labels.toArray(new String[0]), (d, w) -> acts.get(w).run())
+                .setNegativeButton(L.s("Закрыть", "Close"), null)
+                .show();
+    }
+
+    /** Wake-on-LAN for the computer (needs a network cable and Wake on LAN turned on in its BIOS). */
+    private void wakePc() {
+        String mac = prefs.getString("pcMac", "");
+        if (mac.isEmpty()) { askPcMac(); return; }
+        int h = prefs.getInt("pcHdmi", 0);
+        if (h > 0 && !ip().isEmpty()) tv.launch("com.webos.app.hdmi" + h);
+        final List<String> bc = broadcasts();
+        new Thread(() -> {
+            try {
+                Net.wake(mac, bc);
+                ui.post(() -> {
+                    toast(L.s("Сигнал включения отправлен компьютеру", "Power-on signal sent to the computer"));
+                    log(L.s("ПК: Wake-on-LAN → ", "PC: Wake-on-LAN → ") + mac);
+                });
+            } catch (Exception e) {
+                ui.post(() -> toast(L.s("Не удалось: ", "Failed: ") + e.getMessage()));
+            }
+        }).start();
+        if (pcHid != null) { pcHid.start(); pcHid.setAutoReconnect(true); }
+    }
+
+    private void askPcMac() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        TextView info = new TextView(this);
+        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        info.setText(L.s("Выключенный компьютер включается с телефона только по сетевому кабелю — Wi-Fi и Bluetooth у него в это время выключены.\n\n"
+                        + "Один раз:\n"
+                        + "1) Кабель от роутера — в LAN-разъём компьютера.\n"
+                        + "2) BIOS (клавиша Del при включении; нужна USB-клавиатура — Bluetooth там не работает): включите Wake on LAN / Power On by PCI-E, выключите ErP.\n"
+                        + "3) Windows: Device Manager → Network adapters → Ethernet → Power Management: Allow this device to wake the computer + Only allow a magic packet.\n"
+                        + "4) Settings → Network & internet → Ethernet → Physical address (MAC) — впишите сюда:",
+                "A switched-off computer can only be turned on over a network cable — its Wi-Fi and Bluetooth are off.\n\n"
+                        + "Once:\n"
+                        + "1) Cable from the router into the computer's LAN port.\n"
+                        + "2) BIOS (Del while starting; needs a USB keyboard — Bluetooth doesn't work there): enable Wake on LAN / Power On by PCI-E, disable ErP.\n"
+                        + "3) Windows: Device Manager → Network adapters → Ethernet → Power Management: Allow this device to wake the computer + Only allow a magic packet.\n"
+                        + "4) Settings → Network & internet → Ethernet → Physical address (MAC) — enter it here:"));
+        box.addView(info);
+        final EditText field = new EditText(this);
+        field.setHint("AA-BB-CC-DD-EE-FF");
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
+        field.setText(prefs.getString("pcMac", ""));
+        box.addView(field);
+        android.widget.ScrollView sc = new android.widget.ScrollView(this);
+        sc.addView(box);
+        new AlertDialog.Builder(this)
+                .setTitle(L.s("Включение компьютера с телефона", "Turning the computer on from the phone"))
+                .setView(sc)
+                .setPositiveButton(L.s("Сохранить и включить", "Save and turn on"), (d, w) -> {
+                    String mac = field.getText().toString().trim();
+                    try {
+                        Net.parseMac(mac);
+                    } catch (IllegalArgumentException e) {
+                        toast(e.getMessage());
+                        return;
+                    }
+                    prefs.edit().putString("pcMac", mac).apply();
+                    wakePc();
+                })
+                .setNegativeButton(L.s("Отмена", "Cancel"), null)
+                .show();
     }
 
     private void showPcConnect() {
@@ -1842,8 +1950,14 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
                 hint = "";
                 break;
             case PcHid.ST_CONNECTING:
-                chip = "⏳ " + L.s("Подключаюсь к ", "Connecting to ") + (hostName == null ? "…" : hostName);
-                hint = L.s("Компьютер должен быть включён и рядом", "The computer must be on and nearby");
+                if (pcHid != null && pcHid.hasSavedComputer()) {
+                    chip = "⏳ " + L.s("Жду «", "Waiting for “") + pcHid.savedName() + L.s("»…", "”…");
+                    hint = L.s("Включите компьютер — мышь подключится сама, когда загрузится Windows (или коснитесь тачпада)",
+                            "Turn the computer on — the mouse connects by itself once Windows starts (or touch the pad)");
+                } else {
+                    chip = "⏳ " + L.s("Подключаюсь к ", "Connecting to ") + (hostName == null ? "…" : hostName);
+                    hint = L.s("Компьютер должен быть включён и рядом", "The computer must be on and nearby");
+                }
                 break;
             case PcHid.ST_CONNECTED:
                 chip = "🔵 " + pcHostName;
@@ -1855,12 +1969,21 @@ public class MainActivity extends Activity implements TvClient.Listener, PcHid.L
                 hint = L.s("Закройте другие приложения «клавиатура/мышь по Bluetooth»", "Close other Bluetooth keyboard/mouse apps");
                 break;
             default:
-                chip = "⚪ " + L.s("Компьютер не подключён — нажмите", "No computer — tap to connect");
-                hint = L.s("Нажмите на строку сверху, чтобы подключить компьютер", "Tap the bar at the top to connect a computer");
+                if (pcHid != null && pcHid.hasSavedComputer()) {
+                    chip = "⏳ " + L.s("Жду «", "Waiting for “") + pcHid.savedName() + L.s("»…", "”…");
+                    hint = L.s("Включите компьютер — мышь подключится сама, когда загрузится Windows (или коснитесь тачпада)",
+                            "Turn the computer on — the mouse connects by itself once Windows starts (or touch the pad)");
+                } else {
+                    chip = "⚪ " + L.s("Компьютер не подключён — нажмите", "No computer — tap to connect");
+                    hint = L.s("Нажмите на строку сверху, чтобы подключить компьютер", "Tap the bar at the top to connect a computer");
+                }
         }
         if (pcChip != null) pcChip.setText(chip);
         if (pcPadHint != null) pcPadHint.setText(hint);
-        log(L.s("ПК: ", "PC: ") + chip);
+        if (!chip.equals(pcLastChip)) {   // the retries every few seconds would flood the log
+            pcLastChip = chip;
+            log(L.s("ПК: ", "PC: ") + chip);
+        }
         // First time with no remembered computer: show how to pair.
         if (state == PcHid.ST_READY && pcHid != null && !pcHid.hasSavedComputer() && !pcGuideShown && isPcMode() && !isFinishing()) {
             pcGuideShown = true;
